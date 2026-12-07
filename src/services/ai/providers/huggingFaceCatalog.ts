@@ -31,8 +31,16 @@ const GPU_BUILD = /[._-]gpu[._-]/i;
 //gemma 4 plain build runs on both
 const GEMMA_4 = /gemma-4-/i;
 
+//dynamic wi4 files are gpu tuned, cpu prefill collapses
+const GPU_TUNED_BUILD = /dynamic_wi4/i;
+
 export function backendForFile(file: string): 'gpu' | 'cpu' {
   return GPU_BUILD.test(file) || GEMMA_4.test(file) ? 'gpu' : 'cpu';
+}
+
+//smallest file that is not gpu tuned
+function isCpuSuitable(file: string): boolean {
+  return !GPU_TUNED_BUILD.test(file);
 }
 
 //speech and embedding models cannot chat
@@ -272,7 +280,9 @@ function pickFile(siblings: HFSibling[]): { file: string; sizeBytes: number } | 
     .filter((s) => s.rfilename.endsWith(MODEL_EXT) && !VENDOR_BUILD.test(s.rfilename) && (s.size ?? 0) >= MIN_MODEL_BYTES)
     .sort((a, b) => a.size! - b.size!)
     .filter((s) => fitsInDeviceMemory(s.size!));
-  const fitting = candidates.find((s) => !GPU_BUILD.test(s.rfilename)) ?? candidates[0];
+  const fitting = candidates.find((s) => !GPU_BUILD.test(s.rfilename) && isCpuSuitable(s.rfilename))
+    ?? candidates.find((s) => !GPU_BUILD.test(s.rfilename))
+    ?? candidates[0];
   if (!fitting) return null;
   return { file: fitting.rfilename, sizeBytes: fitting.size! };
 }

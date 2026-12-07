@@ -128,7 +128,7 @@ export const BASE_DEFAULTS: AppSettings = {
   //empty means the built-in privatebin instance
   shareInstanceUrl: '',
   litertForceLoad: false,
-  litertContextLength: 8192,
+  litertContextLength: 2048,
   //model id to prompt tier json
   litertPromptTiers: '{}',
   onDeviceDisabledModels: '[]',

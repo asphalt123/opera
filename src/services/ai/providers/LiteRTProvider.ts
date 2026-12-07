@@ -27,7 +27,7 @@ import {
 import { IAIProvider } from './IAIProvider';
 import { getCapabilityOverride, isProviderSupported } from './sources';
 
-const DEFAULT_CONTEXT_TOKENS = 8192;
+const DEFAULT_CONTEXT_TOKENS = 2048;
 const FALLBACK_CONTEXT_TOKENS = [8192, 4096, 2048, 1024];
 
 //documents survive ios cache eviction
