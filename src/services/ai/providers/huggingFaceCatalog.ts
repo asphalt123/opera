@@ -6,7 +6,8 @@ const HF_API = 'https://huggingface.co/api/models';
 const HF_AVATARS = 'https://huggingface.co/api/avatars';
 //only .litertlm containers run, not mediapipe
 const MODEL_EXT = '.litertlm';
-const CACHE_KEY = 'litert_catalog';
+//v2: gpu-first file picks must not reuse v1 cpu picks
+const CACHE_KEY = 'litert_catalog_v2';
 const LIST_LIMIT = 100;
 const SEARCH_LIMIT = 40;
 //resolving costs one blob call each
