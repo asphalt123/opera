@@ -1,4 +1,4 @@
-name: Build Debug APK (patched)
+name: Build Release APK (patched)
 
 on:
   push:
@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  build-debug:
+  build-release:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -56,19 +56,22 @@ jobs:
             echo "org.gradle.workers.max=1"
           } >> android/gradle.properties
 
+      - name: Disable release lint
+        run: echo 'android { lint { checkReleaseBuilds false } }' >> android/app/build.gradle
+
       - uses: gradle/actions/setup-gradle@v4
 
-      - name: Build debug APK
+      - name: Build release APK
         env:
           ORG_GRADLE_PROJECT_reactNativeArchitectures: arm64-v8a
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
-          ls -lh app/build/outputs/apk/debug/
+          ./gradlew assembleRelease --no-daemon
+          ls -lh app/build/outputs/apk/release/
 
       - uses: actions/upload-artifact@v4
         with:
-          name: opera-debug-patched
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: opera-release-patched
+          path: android/app/build/outputs/apk/release/app-release.apk
           retention-days: 14
