@@ -1081,6 +1081,10 @@ export const de: Translations = {
   "settings.litert.deleteTitle": "{name} löschen?",
   "settings.litert.deleteMessage":
     "Das Modell wird von diesem Gerät entfernt. Du kannst es später erneut herunterladen.",
+  "settings.litert.variantTitle": "Variante",
+  "settings.litert.variantHelp": "Die GPU-Version nutzt den Grafikchip und braucht eine kompatible GPU. Die CPU-Version läuft auf jedem Gerät.",
+  "settings.litert.variantCpu": "CPU",
+  "settings.litert.variantGpu": "GPU",
   "settings.litert.contextTitle": "Kontextlänge",
   "settings.litert.contextHelp": "KV-Cache-Budget – niedrigere Werte brauchen weniger Speicher.",
   "settings.litert.threadsTitle": "CPU-Threads",

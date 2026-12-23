@@ -20,6 +20,14 @@ export function isLiteRTModelDownloaded(): boolean {
   return false;
 }
 
+export function isLiteRTModelVariantDownloaded(): boolean {
+  return false;
+}
+
+export function hasLiteRTGpu(): boolean {
+  return false;
+}
+
 export function deleteLiteRTModel(): void {}
 
 export class LiteRTDownloadCancelled extends Error {
@@ -29,7 +37,7 @@ export class LiteRTDownloadCancelled extends Error {
   }
 }
 
-export async function getPendingLiteRTDownload(): Promise<string | null> {
+export async function getPendingLiteRTDownload(): Promise<{ model: string; file?: string } | null> {
   return null;
 }
 

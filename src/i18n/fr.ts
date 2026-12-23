@@ -1120,6 +1120,10 @@ export const fr: Translations = {
   "settings.litert.deleteTitle": "Supprimer {name} ?",
   "settings.litert.deleteMessage":
     "Le modèle est retiré de cet appareil. Tu pourras le télécharger de nouveau plus tard.",
+  "settings.litert.variantTitle": "Version",
+  "settings.litert.variantHelp": "La version GPU utilise la puce graphique et demande un GPU compatible. La version CPU marche sur tous les appareils.",
+  "settings.litert.variantCpu": "CPU",
+  "settings.litert.variantGpu": "GPU",
   "settings.litert.contextTitle": "Longueur de contexte",
   "settings.litert.contextHelp":
     "Budget du cache KV — des valeurs basses consomment moins de mémoire.",

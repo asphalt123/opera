@@ -60,6 +60,7 @@ import {
 } from "../../services/ai/generation/chatGeneration";
 import {
     CatalogEntry,
+    CatalogVariant,
     familyPublisher,
     fetchCatalogEntry,
     fetchFamilies,
@@ -83,7 +84,9 @@ import {
     getInstalledLiteRTModels,
     getLiteRTModelLabel,
     getPendingLiteRTDownload,
+    hasLiteRTGpu,
     isLiteRTModelDownloaded,
+    isLiteRTModelVariantDownloaded,
     LiteRTDownloadCancelled,
     LiteRTDownloadSnapshot,
     LiteRTModelInfo,
@@ -1229,6 +1232,8 @@ export default function SettingsDrawer({
     loading: boolean;
     //undefined while the card loads
     description?: string | null;
+    //picked build before download
+    variantFile?: string;
   } | null>(null);
   //installed model shown in detail sheet
   const [installedModel, setInstalledModel] = useState<{
@@ -2755,13 +2760,13 @@ export default function SettingsDrawer({
     setLitertPage(page);
   };
 
-  const handleDownloadLitert = async (entry: CatalogEntry) => {
+  const handleDownloadLitert = async (entry: CatalogEntry, variantFile?: string) => {
     showLitertPage("provider");
     setDownloadingLitert(entry.repoId);
     setLitertDownloadProgress(null);
     try {
       //progress arrives through the shared subscription below
-      await downloadLiteRTModel(entry.repoId);
+      await downloadLiteRTModel(entry.repoId, undefined, variantFile);
     } catch (e) {
       //failures alert, cancels do not
       if (!(e instanceof LiteRTDownloadCancelled)) {
@@ -2806,12 +2811,12 @@ export default function SettingsDrawer({
     );
   };
 
-  const confirmDownloadLitert = (entry: CatalogEntry) => {
+  const confirmDownloadLitert = (entry: CatalogEntry, variant?: CatalogVariant) => {
     showAlert(
       t("settings.litert.downloadTitle", { name: entry.label }),
       t("settings.litert.downloadMessage", {
         name: entry.label,
-        size: formatBytes(entry.sizeBytes),
+        size: formatBytes(variant?.sizeBytes ?? entry.sizeBytes),
       }),
       [
         {
@@ -2819,7 +2824,7 @@ export default function SettingsDrawer({
           style: "primary",
           onPress: () => {
             setAlertModalVisible(false);
-            handleDownloadLitert(entry);
+            handleDownloadLitert(entry, variant?.file);
           },
         },
         {
@@ -2967,8 +2972,20 @@ export default function SettingsDrawer({
       ),
     );
     const entry = await fetchCatalogEntry(repoId);
+    //prefer what is installed, then gpu on capable devices
+    const variants = entry?.variants ?? [];
+    const installed = variants.find((v) =>
+      isLiteRTModelVariantDownloaded(repoId, v.file),
+    );
+    const preferred =
+      installed ??
+      (hasLiteRTGpu() ? variants.find((v) => v.backend === "gpu") : undefined) ??
+      variants.find((v) => v.file === entry?.file) ??
+      variants[0];
     setLitertDetail((prev) =>
-      prev?.repoId === repoId ? { ...prev, entry, loading: false } : prev,
+      prev?.repoId === repoId
+        ? { ...prev, entry, loading: false, variantFile: preferred?.file }
+        : prev,
     );
   };
 
@@ -3059,8 +3076,8 @@ export default function SettingsDrawer({
     let dropped = false;
     getPendingLiteRTDownload().then((pending) => {
       if (dropped || !pending) return;
-      const entry = getCatalogEntry(pending);
-      if (entry?.url) handleDownloadLitert(entry);
+      const entry = getCatalogEntry(pending.model);
+      if (entry?.url) handleDownloadLitert(entry, pending.file);
     });
     return () => {
       dropped = true;
@@ -6867,9 +6884,21 @@ export default function SettingsDrawer({
 
   const renderLitertDetail = () => {
     if (!litertDetail) return null;
-    const { repoId, entry: resolved, loading, description } = litertDetail;
+    const { repoId, entry: resolved, loading, description, variantFile } = litertDetail;
     const entry = resolved ?? getCatalogEntry(repoId);
-    const installed = isLiteRTModelDownloaded(repoId);
+    //gpu builds only make sense on a gpu device
+    const gpuAvailable = hasLiteRTGpu();
+    const variants = (entry?.variants ?? []).filter(
+      (v) => v.backend !== "gpu" || gpuAvailable,
+    );
+    const selected =
+      variants.find((v) => v.file === variantFile) ??
+      variants.find((v) => v.file === resolved?.file) ??
+      variants[0];
+    const installed = selected
+      ? isLiteRTModelVariantDownloaded(repoId, selected.file)
+      : isLiteRTModelDownloaded(repoId);
+    const sizeBytes = selected?.sizeBytes ?? resolved?.sizeBytes ?? 0;
     const canDownload = !!resolved && !installed && !downloadingLitert;
     const publisher = familyPublisher(entry?.family ?? "");
     const capabilities = (resolved?.capabilities ?? [])
@@ -6914,7 +6943,7 @@ export default function SettingsDrawer({
                 {loading
                   ? t("settings.litert.loading")
                   : resolved
-                    ? formatBytes(resolved.sizeBytes)
+                    ? formatBytes(sizeBytes)
                     : t("settings.litert.unavailable")}
               </Text>
               {capabilities.map((capability) => (
@@ -6932,6 +6961,47 @@ export default function SettingsDrawer({
             </View>
           </View>
 
+          {variants.length > 1 && (
+            <View style={[styles.settingRowVertical, styles.litertVariantPicker]}>
+              <Text style={styles.settingLabel}>
+                {t("settings.litert.variantTitle")}
+              </Text>
+              <Text style={[styles.helpText, styles.litertVariantHelp]}>
+                {t("settings.litert.variantHelp")}
+              </Text>
+              <Group>
+                {variants.map((variant) => (
+                  <ActionButton
+                    key={variant.file}
+                    label={
+                      variant.backend === "gpu"
+                        ? t("settings.litert.variantGpu")
+                        : t("settings.litert.variantCpu")
+                    }
+                    onPress={() =>
+                      setLitertDetail((prev) =>
+                        prev?.repoId === repoId
+                          ? { ...prev, variantFile: variant.file }
+                          : prev,
+                      )
+                    }
+                    rightElement={
+                      <Text
+                        style={[
+                          styles.infoValue,
+                          variant.file === selected?.file && styles.infoValueActive,
+                        ]}
+                        numberOfLines={1}
+                      >
+                        {formatBytes(variant.sizeBytes)}
+                      </Text>
+                    }
+                  />
+                ))}
+              </Group>
+            </View>
+          )}
+
           <Group
             style={[
               styles.highlightGroup,
@@ -6948,7 +7018,7 @@ export default function SettingsDrawer({
               }
               variant="highlight"
               disabled={!canDownload}
-              onPress={() => resolved && confirmDownloadLitert(resolved)}
+              onPress={() => resolved && confirmDownloadLitert(resolved, selected)}
             />
           </Group>
 
@@ -7051,11 +7121,15 @@ export default function SettingsDrawer({
     if (!installedModel) return null;
     const entry = getCatalogEntry(installedModel.id);
     if (!entry) return null;
+    const installedVariant = entry.variants?.find((v) =>
+      isLiteRTModelVariantDownloaded(entry.repoId, v.file),
+    );
+    const sizeBytes = installedVariant?.sizeBytes ?? entry.sizeBytes;
     const publisher = familyPublisher(entry.family);
     const enabled = !onDeviceDisabledModels.includes(entry.repoId);
     const subtitle = publisher
-      ? `${publisher} · ${formatBytes(entry.sizeBytes)}`
-      : formatBytes(entry.sizeBytes);
+      ? `${publisher} · ${formatBytes(sizeBytes)}`
+      : formatBytes(sizeBytes);
 
     return (
       <>
@@ -7103,7 +7177,7 @@ export default function SettingsDrawer({
                 <Text style={styles.litertDetailMeta}>{publisher}</Text>
               )}
               <Text style={styles.litertDetailMeta}>
-                {formatBytes(entry.sizeBytes)}
+                {formatBytes(sizeBytes)}
               </Text>
               {entry.contextLength != null && (
                 <Text style={styles.litertDetailMeta}>
@@ -7159,7 +7233,7 @@ export default function SettingsDrawer({
                   handleDeleteLitert({
                     id: entry.repoId,
                     label: entry.label,
-                    sizeStr: formatBytes(entry.sizeBytes),
+                    sizeStr: formatBytes(sizeBytes),
                   })
                 }
               />
@@ -10289,6 +10363,13 @@ const makeStyles = (Colors: ThemeColors) =>
     litertDetailDownload: {
       marginTop: Spacing.lg2,
     },
+    litertVariantPicker: {
+      marginTop: Spacing.lg2,
+      marginBottom: 0,
+    },
+    litertVariantHelp: {
+      marginBottom: Spacing.md,
+    },
     litertDetailSection: {
       marginTop: Spacing.xxl,
     },
@@ -10484,6 +10565,9 @@ const makeStyles = (Colors: ThemeColors) =>
       color: Colors.textMuted,
       fontFamily: Fonts.body,
       fontSize: FontSizes.label,
+    },
+    infoValueActive: {
+      color: Colors.textPrimary,
     },
     cloudAccount: {
       alignItems: "center",

@@ -43,6 +43,13 @@ const CHAT_PIPELINES = ['text-generation', 'image-text-to-text'];
 //scoped to drop hobbyist re-uploads
 const CATALOG_AUTHOR = 'litert-community';
 
+export type CatalogVariant = {
+  file: string;
+  url: string;
+  sizeBytes: number;
+  backend: "cpu" | "gpu";
+};
+
 export type CatalogEntry = {
   repoId: string;
   label: string;
@@ -54,6 +61,8 @@ export type CatalogEntry = {
   baseModel?: string;
   //compiled kv cache, 0 unknown
   contextLength?: number;
+  //one build per backend when the repo offers both
+  variants?: CatalogVariant[];
 };
 
 export type ModelFamily = { id: string; label: string; repoIds: string[] };
@@ -171,7 +180,16 @@ function sanitize(parsed: unknown): Store {
     : [];
   const entries: Record<string, CatalogEntry> = {};
   for (const [key, value] of Object.entries(raw.entries ?? {})) {
-    if (value && typeof value.url === 'string' && typeof value.sizeBytes === 'number') entries[key] = value;
+    if (!value || typeof value.url !== 'string' || typeof value.sizeBytes !== 'number') continue;
+    const variants = Array.isArray(value.variants)
+      ? value.variants.filter((v): v is CatalogVariant =>
+          !!v && typeof v.file === 'string' && typeof v.url === 'string'
+          && typeof v.sizeBytes === 'number' && (v.backend === 'cpu' || v.backend === 'gpu'))
+      : [];
+    const entry: CatalogEntry = { ...value };
+    if (variants.length > 0) entry.variants = variants;
+    else delete entry.variants;
+    entries[key] = entry;
   }
   return { families, entries };
 }
@@ -250,6 +268,7 @@ export async function fetchFamilies(): Promise<ModelFamily[]> {
       capabilities: capabilitiesFromTags(model.id, model.tags ?? [], model.pipeline_tag),
       baseModel: baseModelFromTags(model.tags ?? []),
       contextLength: known?.contextLength,
+      variants: known?.variants,
     };
   }
 
@@ -265,16 +284,41 @@ export async function fetchFamilies(): Promise<ModelFamily[]> {
   return families;
 }
 
-//smallest fitting build keeps headroom
-//gpu gemma build garbles on litert
-function pickFile(siblings: HFSibling[]): { file: string; sizeBytes: number } | null {
+//liteRT-LM 0.19.1 ships with the app
+const RUNTIME_VERSION = 191;
+
+//versioned gpu builds must match the bundled runtime
+function runtimeFits(file: string): boolean {
+  const version = file.match(/[._-]v(\d{4})(?=[._-])/)?.[1];
+  return version === undefined || Number(version) <= RUNTIME_VERSION;
+}
+
+//smallest fitting build per backend, standard first
+function pickFiles(repoId: string, siblings: HFSibling[]): { file: string; url: string; sizeBytes: number; variants: CatalogVariant[] } | null {
   const candidates = siblings
     .filter((s) => s.rfilename.endsWith(MODEL_EXT) && !VENDOR_BUILD.test(s.rfilename) && (s.size ?? 0) >= MIN_MODEL_BYTES)
     .sort((a, b) => a.size! - b.size!)
     .filter((s) => fitsInDeviceMemory(s.size!));
-  const fitting = candidates.find((s) => !GPU_BUILD.test(s.rfilename)) ?? candidates[0];
-  if (!fitting) return null;
-  return { file: fitting.rfilename, sizeBytes: fitting.size! };
+  if (candidates.length === 0) return null;
+  const standard = candidates.find((s) => !GPU_BUILD.test(s.rfilename));
+  //gpu gemma build garbles on litert
+  const gpu = GEMMA_4.test(repoId)
+    ? undefined
+    : candidates.find((s) => GPU_BUILD.test(s.rfilename) && runtimeFits(s.rfilename));
+  const fallback = standard ?? gpu ?? candidates[0];
+  const toVariant = (s: HFSibling): CatalogVariant => ({
+    file: s.rfilename,
+    url: `https://huggingface.co/${repoId}/resolve/main/${s.rfilename}`,
+    sizeBytes: s.size!,
+    backend: GPU_BUILD.test(s.rfilename) ? "gpu" : "cpu",
+  });
+  const variants: CatalogVariant[] = [];
+  if (standard) variants.push(toVariant(standard));
+  if (gpu && gpu.rfilename !== fallback.rfilename) variants.push(toVariant(gpu));
+  //no standard build means gpu is the only choice
+  if (!standard) variants.push(toVariant(fallback));
+  const chosen = variants.find((v) => v.file === fallback.rfilename) ?? variants[0];
+  return { file: chosen.file, url: chosen.url, sizeBytes: chosen.sizeBytes, variants };
 }
 
 //manifest decides capabilities and cache
@@ -300,7 +344,7 @@ async function readManifest(repoId: string): Promise<{ capabilities: string[] | 
 async function resolveEntry(repoId: string): Promise<CatalogEntry | null> {
   try {
     const model: HFModel = await getJson(`${HF_API}/${repoId}?blobs=true`);
-    const picked = pickFile(model.siblings ?? []);
+    const picked = pickFiles(repoId, model.siblings ?? []);
     if (!picked) return null;
 
     const hasManifest = (model.siblings ?? []).some((s) => s.rfilename === 'litertlm_manifest.json');
@@ -313,8 +357,9 @@ async function resolveEntry(repoId: string): Promise<CatalogEntry | null> {
       label: repoLabel(repoId),
       family: familyOf(repoId),
       file: picked.file,
-      url: `https://huggingface.co/${repoId}/resolve/main/${picked.file}`,
+      url: picked.url,
       sizeBytes: picked.sizeBytes,
+      variants: picked.variants,
       capabilities,
       baseModel: baseModelFromTags(model.tags ?? []),
       contextLength: manifest?.contextLength ?? 0,
@@ -369,8 +414,8 @@ export function sameFamilyModels(repoId: string): string[] {
 //sizes resolve on pick, not on listing
 export async function fetchCatalogEntry(repoId: string): Promise<CatalogEntry | null> {
   const known = store.entries[repoId];
-  //old entries lack the cache size
-  if (known?.url && known.contextLength !== undefined) return known;
+  //old entries lack the cache size or build choices
+  if (known?.url && known.contextLength !== undefined && known.variants !== undefined) return known;
   const entry = await resolveEntry(repoId);
   persist();
   return entry ?? (known?.url ? known : null);

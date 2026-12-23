@@ -21,6 +21,7 @@ import { ToolCall, ToolDefinition } from '../tools/ITool';
 import {
   backendForFile,
   CatalogEntry,
+  CatalogVariant,
   fetchCatalogEntry,
   formatBytes,
   getCatalogEntry,
@@ -62,6 +63,29 @@ function localSize(file: File): number {
   }
 }
 
+function variantsOf(entry: CatalogEntry): CatalogVariant[] {
+  if (entry.variants?.length) return entry.variants;
+  return [{ file: entry.file, url: entry.url, sizeBytes: entry.sizeBytes, backend: backendForFile(entry.file) }];
+}
+
+//entry points at the picked build
+function variantEntry(entry: CatalogEntry, variant: CatalogVariant): CatalogEntry {
+  return { ...entry, file: variant.file, url: variant.url, sizeBytes: variant.sizeBytes };
+}
+
+function isVariantDownloaded(entry: CatalogEntry, variant: CatalogVariant): boolean {
+  return localSize(localFile(variantEntry(entry, variant))) === variant.sizeBytes;
+}
+
+function installedVariant(entry: CatalogEntry): CatalogVariant | null {
+  return variantsOf(entry).find((variant) => isVariantDownloaded(entry, variant)) ?? null;
+}
+
+function defaultVariant(entry: CatalogEntry): CatalogVariant {
+  const variants = variantsOf(entry);
+  return variants.find((variant) => variant.file === entry.file) ?? variants[0];
+}
+
 export function getLiteRTModelLabel(modelName: string): string {
   return getCatalogEntry(modelName)?.label ?? modelName;
 }
@@ -71,8 +95,13 @@ export type LiteRTModelInfo = { id: string; label: string; sizeStr: string };
 //disk managed here, browsing in the sheet
 export function getInstalledLiteRTModels(): LiteRTModelInfo[] {
   return listCatalogEntries()
-    .filter((entry) => isLiteRTModelDownloaded(entry.repoId))
-    .map((entry) => ({ id: entry.repoId, label: entry.label, sizeStr: formatBytes(entry.sizeBytes) }));
+    .map((entry) => {
+      const variant = installedVariant(entry);
+      return variant
+        ? { id: entry.repoId, label: entry.label, sizeStr: formatBytes(variant.sizeBytes) }
+        : null;
+    })
+    .filter((model): model is LiteRTModelInfo => model !== null);
 }
 
 export function isLiteRTModel(modelName: string): boolean {
@@ -84,14 +113,31 @@ export function isLiteRTModelDownloaded(modelName: string): boolean {
   const model = getCatalogEntry(modelName);
   if (!model?.url || !isProviderSupported('litert')) return false;
   //full blob counts as installed
-  return localSize(localFile(model)) === model.sizeBytes;
+  return installedVariant(model) !== null;
+}
+
+export function isLiteRTModelVariantDownloaded(modelName: string, file: string): boolean {
+  const model = getCatalogEntry(modelName);
+  if (!model?.url || !isProviderSupported('litert')) return false;
+  const variant = variantsOf(model).find((v) => v.file === file);
+  return variant ? isVariantDownloaded(model, variant) : false;
+}
+
+export function hasLiteRTGpu(): boolean {
+  try {
+    return getDeviceInfo().gpuAvailable;
+  } catch {
+    return false;
+  }
 }
 
 export function deleteLiteRTModel(modelName: string): void {
   const model = getCatalogEntry(modelName);
   if (!model?.url) throw new Error(`Unknown LiteRT model: ${modelName}`);
-  const file = localFile(model);
-  if (file.exists) file.delete();
+  for (const variant of variantsOf(model)) {
+    const file = localFile(variantEntry(model, variant));
+    if (file.exists) file.delete();
+  }
 }
 
 type ProgressCallback = (progress: number, etaSeconds: number, speedStr: string, sizeStr: string) => void;
@@ -190,21 +236,29 @@ function resumeStateFor(entry: CatalogEntry, file: File): DownloadPauseState | n
 }
 
 //settings can finish a mid-flight model
-async function setPendingDownload(modelName: string | null): Promise<void> {
+async function setPendingDownload(modelName: string | null, file?: string): Promise<void> {
   try {
-    await Settings.setLocal(PENDING_KEY, modelName ?? '');
+    const value = !modelName ? '' : file ? `${modelName}|${file}` : modelName;
+    await Settings.setLocal(PENDING_KEY, value);
   } catch (error) {
     console.warn('[LiteRT] could not record the pending download:', error);
   }
 }
 
-export async function getPendingLiteRTDownload(): Promise<string | null> {
+export async function getPendingLiteRTDownload(): Promise<{ model: string; file?: string } | null> {
   try {
     const stored = (await Settings.getLocal(PENDING_KEY))?.trim();
     if (!stored) return null;
-    const entry = getCatalogEntry(stored);
-    if (!entry?.url || isLiteRTModelDownloaded(stored)) return null;
-    return stored;
+    const split = stored.indexOf('|');
+    const modelName = split >= 0 ? stored.slice(0, split) : stored;
+    const file = split >= 0 ? stored.slice(split + 1) : undefined;
+    const entry = getCatalogEntry(modelName);
+    if (!entry?.url) return null;
+    const variant = file ? variantsOf(entry).find((v) => v.file === file) : undefined;
+    //finished blobs have nothing left to resume
+    const target = variant ? variantEntry(entry, variant) : entry;
+    if (target.sizeBytes > 0 && localSize(localFile(target)) >= target.sizeBytes) return null;
+    return { model: modelName, file: variant?.file };
   } catch {
     return null;
   }
@@ -215,11 +269,15 @@ export function cancelLiteRTDownload(modelName: string): void {
 }
 
 //download now, build the engine later
-export async function downloadLiteRTModel(modelName: string, onProgress?: ProgressCallback): Promise<void> {
-  const model = getCatalogEntry(modelName);
-  if (!model?.url) throw new Error(`Unknown LiteRT model: ${modelName}`);
+export async function downloadLiteRTModel(modelName: string, onProgress?: ProgressCallback, variantFile?: string): Promise<void> {
+  const entry = getCatalogEntry(modelName);
+  if (!entry?.url) throw new Error(`Unknown LiteRT model: ${modelName}`);
   if (!isProviderSupported('litert')) throw new Error('LiteRT-LM is not available on this platform');
-  if (isLiteRTModelDownloaded(modelName)) return;
+  const variants = variantsOf(entry);
+  const requested = variantFile ? variants.find((v) => v.file === variantFile) : undefined;
+  const variant = requested ?? installedVariant(entry) ?? defaultVariant(entry);
+  if (isVariantDownloaded(entry, variant)) return;
+  const model = variantEntry(entry, variant);
 
   //second callers ride the same transfer
   const existing = activeDownloads.get(modelName);
@@ -260,7 +318,7 @@ export async function downloadLiteRTModel(modelName: string, onProgress?: Progre
 
   const download = (async () => {
     await reporter.start(alreadyDone);
-    await setPendingDownload(modelName);
+    await setPendingDownload(modelName, model.file);
     try {
       await (resumeState ? task.resumeAsync() : task.downloadAsync());
     } catch (e) {
@@ -275,6 +333,16 @@ export async function downloadLiteRTModel(modelName: string, onProgress?: Progre
   try {
     await download;
     await setPendingDownload(null);
+    //one build per model
+    for (const other of variants) {
+      if (other.file === model.file) continue;
+      try {
+        const otherFile = localFile(variantEntry(entry, other));
+        if (otherFile.exists) otherFile.delete();
+      } catch (error) {
+        console.warn('[LiteRT] could not remove the other build:', error);
+      }
+    }
   } catch (e) {
     //cancel drops bytes, interrupts resume
     if (e instanceof LiteRTDownloadCancelled) {
@@ -336,11 +404,21 @@ function stablePrompt(prompt: string): string {
   return at >= 0 ? prompt.slice(0, at) : prompt;
 }
 
+//engine trims user text, compare loosely
+function sameTranscript(engine: LiteRTMessage[], history: LiteRTMessage[]): boolean {
+  if (engine.length !== history.length) return false;
+  return engine.every(
+    (m, i) => m.role === history[i].role && m.content.trim() === history[i].content.trim()
+  );
+}
+
 export class LiteRTProvider implements IAIProvider {
   private llm: LiteRTLMInstance | null = null;
   private loadedModel: string | null = null;
   private loadedKey = '';
   private loadedMultimodal = false;
+  private loadedBackend: Backend = 'cpu';
+  private loadedContextCap = 0;
   //engine transcript kept for kv cache reuse
   private transcript: LiteRTMessage[] | null = null;
   private transcriptPrompt = '';
@@ -367,7 +445,8 @@ export class LiteRTProvider implements IAIProvider {
     //bundle metadata knows when thinking exists
     if (entry?.url && isLiteRTModelDownloaded(modelName)) {
       try {
-        const info = await inspectModel(localFile(entry).uri);
+        const variant = installedVariant(entry) ?? defaultVariant(entry);
+        const info = await inspectModel(localFile(variantEntry(entry, variant)).uri);
         if (info.llm?.supportsThinking && !caps.includes('thinking')) caps.push('thinking');
       } catch {}
     }
@@ -435,14 +514,13 @@ export class LiteRTProvider implements IAIProvider {
       //same transcript continues the live conversation
       const reuse = this.transcript !== null
         && this.transcriptPrompt === promptKey
-        && JSON.stringify(this.transcript) === JSON.stringify(history);
+        && sameTranscript(this.transcript, history);
       if (!reuse) {
         llm.resetConversation(JSON.stringify(history), systemPrompt);
         this.transcript = null;
       }
       this.transcriptPrompt = promptKey;
 
-      let reply = '';
       const startTime = Date.now();
       try {
         await llm.execute(
@@ -450,7 +528,6 @@ export class LiteRTProvider implements IAIProvider {
           (token) => {
             //drop chunks after an abort
             if (aborted || !token) return;
-            reply += token;
             onChunk(token);
           },
           { thinking: toThinkingOptions(options?.think) }
@@ -462,7 +539,8 @@ export class LiteRTProvider implements IAIProvider {
       }
 
       if (!aborted) {
-        this.transcript = [...history, { role: 'model', content: reply }];
+        //engine history includes the user and model turns
+        this.transcript = llm.getHistory();
         const stats = llm.getStats();
         onMetrics?.({
           model: modelName,
@@ -498,19 +576,29 @@ export class LiteRTProvider implements IAIProvider {
   private async load(modelName: string, multimodal: boolean, onProgress?: ProgressCallback): Promise<LiteRTLMInstance> {
     if (!isProviderSupported('litert')) throw new Error('LiteRT-LM is not available on this platform');
     let model = getCatalogEntry(modelName);
-    //backfill the cache size of old entries
-    if (model?.url && model.contextLength === undefined) {
+    //backfill the cache size and build choices of old entries
+    if (model?.url && (model.contextLength === undefined || model.variants === undefined)) {
       model = (await fetchCatalogEntry(modelName).catch(() => null)) ?? model;
     }
     if (!model?.url) throw new Error(`Unknown LiteRT model: ${modelName}`);
+    //load the build that is on disk
+    const activeVariant = installedVariant(model) ?? defaultVariant(model);
+    model = variantEntry(model, activeVariant);
 
     if (!this.llm) this.llm = createLLM();
     const llm = this.llm;
     const settings = Settings.getCached();
-    //file or settings rebuild the engine
-    const loadKey = [model.file, settings.litertContextLength, settings.litertForceLoad, settings.litertThreads].join('|');
-    //encoders cost gigabytes, load on demand
-    if (this.loadedModel === modelName && this.loadedKey === loadKey && (this.loadedMultimodal || !multimodal)) return llm;
+    const requestedContext = settings.litertContextLength || DEFAULT_CONTEXT_TOKENS;
+    const threads = settings.litertThreads;
+
+    //same bundle and effective settings keep the engine
+    if (this.loadedModel === modelName && (this.loadedMultimodal || !multimodal)) {
+      const contextTokens = Math.min(requestedContext, this.loadedContextCap || Infinity);
+      //threads only change the cpu backend
+      const threadKey = this.loadedBackend === 'cpu' && threads > 0 ? threads : '';
+      const key = [model.file, contextTokens, settings.litertForceLoad, threadKey].join('|');
+      if (key === this.loadedKey) return llm;
+    }
 
     //free the previous engine first
     if (this.loadedModel) {
@@ -521,7 +609,7 @@ export class LiteRTProvider implements IAIProvider {
     }
 
     //weights first, retried loads skip reporting
-    await downloadLiteRTModel(modelName, onProgress);
+    await downloadLiteRTModel(modelName, onProgress, activeVariant.file);
 
     const forceLoad = settings.litertForceLoad;
     const uri = localFile(model).uri;
@@ -542,11 +630,10 @@ export class LiteRTProvider implements IAIProvider {
     }
     //compiled cache cannot grow
     const contextCap = model.contextLength || info?.defaultContextTokens || 0;
-    const configuredContext = Math.min(
-      settings.litertContextLength || DEFAULT_CONTEXT_TOKENS,
-      contextCap || Infinity,
-    );
-    const threads = settings.litertThreads;
+    const configuredContext = Math.min(requestedContext, contextCap || Infinity);
+    const threadKey = backend === 'cpu' && threads > 0 ? threads : '';
+    //file, effective context or settings rebuild the engine
+    const loadKey = [model.file, configuredContext, forceLoad, threadKey].join('|');
 
     console.log(`[LiteRT] backend: ${backend}`);
 
@@ -614,6 +701,8 @@ export class LiteRTProvider implements IAIProvider {
         this.loadedModel = modelName;
         this.loadedKey = loadKey;
         this.loadedMultimodal = multimodal;
+        this.loadedBackend = backend;
+        this.loadedContextCap = contextCap;
         this.transcript = null;
         console.log(`[LiteRT] loaded: ${modelName} context=${contextTokens} backend=${backend} multimodal=${multimodal}`);
         return llm;

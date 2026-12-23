@@ -1109,6 +1109,10 @@ export const en = {
   "settings.litert.deleteTitle": "Delete {name}?",
   "settings.litert.deleteMessage":
     "The model is removed from this device. You can download it again later.",
+  "settings.litert.variantTitle": "Build",
+  "settings.litert.variantHelp": "The GPU build uses the graphics chip and needs a compatible GPU. The CPU build works on every device.",
+  "settings.litert.variantCpu": "CPU",
+  "settings.litert.variantGpu": "GPU",
   "settings.litert.contextTitle": "Context Length",
   "settings.litert.contextHelp": "KV cache budget — lower values use less memory.",
   "settings.litert.threadsTitle": "CPU threads",
