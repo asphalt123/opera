@@ -6886,11 +6886,7 @@ export default function SettingsDrawer({
     if (!litertDetail) return null;
     const { repoId, entry: resolved, loading, description, variantFile } = litertDetail;
     const entry = resolved ?? getCatalogEntry(repoId);
-    //gpu builds only make sense on a gpu device
-    const gpuAvailable = hasLiteRTGpu();
-    const variants = (entry?.variants ?? []).filter(
-      (v) => v.backend !== "gpu" || gpuAvailable,
-    );
+    const variants = entry?.variants ?? [];
     const selected =
       variants.find((v) => v.file === variantFile) ??
       variants.find((v) => v.file === resolved?.file) ??

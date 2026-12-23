@@ -27,6 +27,7 @@ import {
   getCatalogEntry,
   hydrateLiteRTCatalog,
   listCatalogEntries,
+  VARIANTS_VERSION,
 } from './huggingFaceCatalog';
 import { IAIProvider } from './IAIProvider';
 import { getCapabilityOverride, isProviderSupported } from './sources';
@@ -74,10 +75,13 @@ function variantEntry(entry: CatalogEntry, variant: CatalogVariant): CatalogEntr
 }
 
 function isVariantDownloaded(entry: CatalogEntry, variant: CatalogVariant): boolean {
+  if (!variant.file) return false;
   return localSize(localFile(variantEntry(entry, variant))) === variant.sizeBytes;
 }
 
 function installedVariant(entry: CatalogEntry): CatalogVariant | null {
+  //skip catalog entries that were never resolved
+  if (!entry.url) return null;
   return variantsOf(entry).find((variant) => isVariantDownloaded(entry, variant)) ?? null;
 }
 
@@ -577,12 +581,15 @@ export class LiteRTProvider implements IAIProvider {
     if (!isProviderSupported('litert')) throw new Error('LiteRT-LM is not available on this platform');
     let model = getCatalogEntry(modelName);
     //backfill the cache size and build choices of old entries
-    if (model?.url && (model.contextLength === undefined || model.variants === undefined)) {
+    if (model?.url && (model.contextLength === undefined || model.variantsVersion !== VARIANTS_VERSION)) {
       model = (await fetchCatalogEntry(modelName).catch(() => null)) ?? model;
     }
     if (!model?.url) throw new Error(`Unknown LiteRT model: ${modelName}`);
     //load the build that is on disk
+    const variants = variantsOf(model);
     const activeVariant = installedVariant(model) ?? defaultVariant(model);
+    //more than one build means the user picked one
+    const pickedBuild = variants.length > 1 ? activeVariant.backend : null;
     model = variantEntry(model, activeVariant);
 
     if (!this.llm) this.llm = createLLM();
@@ -620,8 +627,9 @@ export class LiteRTProvider implements IAIProvider {
     } catch (e) {
       console.warn('[LiteRT] inspect failed:', e);
     }
-    let backend: Backend = backendForFile(model.file);
-    if (info) {
+    //picked build sets the backend, else the bundle decides
+    let backend: Backend = pickedBuild ?? backendForFile(model.file);
+    if (info && !pickedBuild) {
       try {
         backend = recommendBackend(info, { device: getDeviceInfo() }).backend;
       } catch {
