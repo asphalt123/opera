@@ -639,11 +639,14 @@ export class LiteRTProvider implements IAIProvider {
     //compiled cache cannot grow
     const contextCap = model.contextLength || info?.defaultContextTokens || 0;
     const configuredContext = Math.min(requestedContext, contextCap || Infinity);
-    const threadKey = backend === 'cpu' && threads > 0 ? threads : '';
-    //file, effective context or settings rebuild the engine
-    const loadKey = [model.file, configuredContext, forceLoad, threadKey].join('|');
 
-    console.log(`[LiteRT] backend: ${backend}`);
+    console.log(
+      `[LiteRT] backend: ${backend} ` +
+      `source=${pickedBuild ? 'picked build' : info ? 'bundle' : 'file name'}`
+    );
+
+    //gpu falls back to cpu when the driver fails
+    const backends: Backend[] = backend === 'gpu' ? ['gpu', 'cpu'] : ['cpu'];
 
     //pre-flight memory check with fallback
     const contextCandidates = forceLoad
@@ -652,79 +655,99 @@ export class LiteRTProvider implements IAIProvider {
 
     //smaller context cannot fix oversized weights
     const floorContext = contextCandidates[contextCandidates.length - 1];
-    const floorEstimate = estimateMemory({
-      modelFileSizeBytes: model.sizeBytes,
-      availableMemoryBytes: llm.getMemoryUsage().availableMemoryBytes,
-      config: { backend, maxContextTokens: floorContext },
-    });
-    if (!forceLoad && floorEstimate.verdict === 'critical') {
-      throw new Error(
-        `not enough memory for ${getLiteRTModelLabel(modelName)}: ` +
-        `${formatBytes(floorEstimate.totalEstimatedBytes)} needed at ${floorContext} tokens, ` +
-        `${formatBytes(floorEstimate.availableBytes)} available`
-      );
-    }
-
     let lastError: unknown = null;
 
-    for (const contextTokens of contextCandidates) {
-      try {
-        const memory = llm.getMemoryUsage();
-        const estimate = estimateMemory({
-          modelFileSizeBytes: model.sizeBytes,
-          availableMemoryBytes: memory.availableMemoryBytes,
-          config: { backend, maxContextTokens: contextTokens },
-        });
-        console.log(
-          `[LiteRT] pre-flight: verdict=${estimate.verdict} ` +
-          `model=${formatBytes(model.sizeBytes)} avail=${formatBytes(memory.availableMemoryBytes)} ` +
-          `context=${contextTokens}`
+    for (const attemptBackend of backends) {
+      //a new backend after a failure
+      if (attemptBackend !== backend) {
+        console.warn(
+          `[LiteRT] falling back to ${attemptBackend} backend: ` +
+          `${lastError instanceof Error ? lastError.message : String(lastError)}`
         );
-        if (estimate.verdict !== 'safe') {
-          console.warn(`[LiteRT] recommendation: ${estimate.recommendation}`);
-        }
+      }
+      const floorEstimate = estimateMemory({
+        modelFileSizeBytes: model.sizeBytes,
+        availableMemoryBytes: llm.getMemoryUsage().availableMemoryBytes,
+        config: { backend: attemptBackend, maxContextTokens: floorContext },
+      });
+      if (!forceLoad && floorEstimate.verdict === 'critical') {
+        const detail =
+          `not enough memory for ${getLiteRTModelLabel(modelName)}: ` +
+          `${formatBytes(floorEstimate.totalEstimatedBytes)} needed at ${floorContext} tokens, ` +
+          `${formatBytes(floorEstimate.availableBytes)} available`;
+        console.warn(`[LiteRT] backend ${attemptBackend} skipped: ${detail}`);
+        lastError = new Error(detail);
+        continue;
+      }
 
-        await llm.loadModel(uri, {
-          backend,
-          multimodal,
-          maxContextTokens: contextTokens,
-          forceLoad,
-          ...(backend === 'cpu' && threads > 0 ? { numThreads: threads } : {}),
-        });
-
-        //unload model before os kills process
-        llm.setMemoryWarningCallback((level, usage) => {
-          console.warn(`[LiteRT] memory warning: level=${level} avail=${formatBytes(usage.availableMemoryBytes)} rss=${formatBytes(usage.residentBytes)}`);
-          if (level === 'critical' && this.loadedModel) {
-            this.enqueue(async () => {
-              if (!this.loadedModel) return;
-              this.loadedModel = null;
-              this.loadedMultimodal = false;
-              this.transcript = null;
-              await llm.unload();
-            }).catch(() => {});
+      for (const contextTokens of contextCandidates) {
+        try {
+          const memory = llm.getMemoryUsage();
+          const estimate = estimateMemory({
+            modelFileSizeBytes: model.sizeBytes,
+            availableMemoryBytes: memory.availableMemoryBytes,
+            config: { backend: attemptBackend, maxContextTokens: contextTokens },
+          });
+          console.log(
+            `[LiteRT] pre-flight: verdict=${estimate.verdict} backend=${attemptBackend} ` +
+            `model=${formatBytes(model.sizeBytes)} avail=${formatBytes(memory.availableMemoryBytes)} ` +
+            `context=${contextTokens}`
+          );
+          if (estimate.verdict !== 'safe') {
+            console.warn(`[LiteRT] recommendation: ${estimate.recommendation}`);
           }
-        });
 
-        this.loadedModel = modelName;
-        this.loadedKey = loadKey;
-        this.loadedMultimodal = multimodal;
-        this.loadedBackend = backend;
-        this.loadedContextCap = contextCap;
-        this.transcript = null;
-        console.log(`[LiteRT] loaded: ${modelName} context=${contextTokens} backend=${backend} multimodal=${multimodal}`);
-        return llm;
-      } catch (e) {
-        if (isMemoryError(e)) {
+          await llm.loadModel(uri, {
+            backend: attemptBackend,
+            multimodal,
+            maxContextTokens: contextTokens,
+            forceLoad,
+            ...(attemptBackend === 'cpu' && threads > 0 ? { numThreads: threads } : {}),
+          });
+
+          //unload model before os kills process
+          llm.setMemoryWarningCallback((level, usage) => {
+            console.warn(`[LiteRT] memory warning: level=${level} avail=${formatBytes(usage.availableMemoryBytes)} rss=${formatBytes(usage.residentBytes)}`);
+            if (level === 'critical' && this.loadedModel) {
+              this.enqueue(async () => {
+                if (!this.loadedModel) return;
+                this.loadedModel = null;
+                this.loadedMultimodal = false;
+                this.transcript = null;
+                await llm.unload();
+              }).catch(() => {});
+            }
+          });
+
+          //threads only change the cpu backend
+          const threadKey = attemptBackend === 'cpu' && threads > 0 ? threads : '';
+          //file, effective context or settings rebuild the engine
+          this.loadedKey = [model.file, configuredContext, forceLoad, threadKey].join('|');
+          this.loadedModel = modelName;
+          this.loadedMultimodal = multimodal;
+          this.loadedBackend = attemptBackend;
+          this.loadedContextCap = contextCap;
+          this.transcript = null;
+          console.log(`[LiteRT] loaded: ${modelName} context=${contextTokens} backend=${attemptBackend} multimodal=${multimodal}`);
+          return llm;
+        } catch (e) {
+          if (isMemoryError(e)) {
+            console.warn(
+              `[LiteRT] backend ${attemptBackend} memory error at context=${contextTokens}: ` +
+              `verdict=${e.estimate.verdict} recommendation=${e.estimate.recommendation}`
+            );
+            lastError = e;
+            if (forceLoad) break;
+            continue;
+          }
+          //any loadModel error retries on the next backend (gpu -> cpu)
           console.warn(
-            `[LiteRT] MemoryError at context=${contextTokens}: verdict=${e.estimate.verdict} ` +
-            `recommendation=${e.estimate.recommendation}`
+            `[LiteRT] backend ${attemptBackend} load failed at context=${contextTokens}: ` +
+            `${e instanceof Error ? e.message : String(e)}`
           );
           lastError = e;
-          if (forceLoad) break;
-          continue;
+          break;
         }
-        throw e;
       }
     }
 
