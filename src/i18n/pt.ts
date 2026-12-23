@@ -1083,6 +1083,8 @@ export const pt: Translations = {
     "O modelo é removido deste dispositivo. Podes transferi-lo novamente mais tarde.",
   "settings.litert.contextTitle": "Tamanho do contexto",
   "settings.litert.contextHelp": "Orçamento da cache KV: valores mais baixos usam menos memória.",
+  "settings.litert.threadsTitle": "Threads da CPU",
+  "settings.litert.threadsHelp": "Núcleos de CPU usados pelos modelos no dispositivo com o backend de CPU. Valores mais altos são mais rápidos mas gastam mais bateria.",
   "settings.litert.forceLoad": "Forçar carregamento",
   "settings.litert.forceLoadHelp":
     "Ignora a verificação prévia de memória e permite transferir modelos demasiado grandes para este dispositivo. Pode bloquear se o dispositivo ficar sem memória.",

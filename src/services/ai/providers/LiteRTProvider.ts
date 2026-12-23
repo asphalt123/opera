@@ -3,7 +3,10 @@ import { Platform } from 'react-native';
 import {
   createLLM,
   estimateMemory,
+  getDeviceInfo,
+  inspectModel,
   isMemoryError,
+  recommendBackend,
   type Backend,
   type LiteRTLMInstance,
   type Message as LiteRTMessage,
@@ -321,9 +324,16 @@ function abortError(): Error {
 }
 
 //reflection maps to a thinking budget
-function toThinkingOptions(think?: boolean | string): { enabled: boolean; tokenBudget: number } | undefined {
-  if (!think || think === 'none') return undefined;
+function toThinkingOptions(think?: boolean | string): { enabled: boolean; tokenBudget?: number } {
+  //engine default turns thinking on for qwen3
+  if (!think || think === 'none') return { enabled: false };
   return { enabled: true, tokenBudget: think === 'low' ? 512 : 2048 };
+}
+
+//date and location change each turn, keep the stable prompt
+function stablePrompt(prompt: string): string {
+  const at = prompt.indexOf('\n\n[System Context]');
+  return at >= 0 ? prompt.slice(0, at) : prompt;
 }
 
 export class LiteRTProvider implements IAIProvider {
@@ -331,6 +341,9 @@ export class LiteRTProvider implements IAIProvider {
   private loadedModel: string | null = null;
   private loadedKey = '';
   private loadedMultimodal = false;
+  //engine transcript kept for kv cache reuse
+  private transcript: LiteRTMessage[] | null = null;
+  private transcriptPrompt = '';
   //engine work runs one at a time
   private pending: Promise<unknown> = Promise.resolve();
 
@@ -349,7 +362,16 @@ export class LiteRTProvider implements IAIProvider {
   //no litert tools, always prompt fallback
   async getModelCapabilities(modelName: string): Promise<string[]> {
     if (!isProviderSupported('litert')) return [];
-    return getCatalogEntry(modelName)?.capabilities ?? [];
+    const entry = getCatalogEntry(modelName);
+    const caps = [...(entry?.capabilities ?? [])];
+    //bundle metadata knows when thinking exists
+    if (entry?.url && isLiteRTModelDownloaded(modelName)) {
+      try {
+        const info = await inspectModel(localFile(entry).uri);
+        if (info.llm?.supportsThinking && !caps.includes('thinking')) caps.push('thinking');
+      } catch {}
+    }
+    return caps;
   }
 
   //warm the disk, big downloads explicit
@@ -392,6 +414,7 @@ export class LiteRTProvider implements IAIProvider {
     const abortedEarly = new Promise<never>((_, reject) => { rejectOnAbort = reject; });
     const onAbort = () => {
       aborted = true;
+      this.transcript = null;
       rejectOnAbort(abortError());
     };
     signal?.addEventListener('abort', onAbort);
@@ -408,20 +431,38 @@ export class LiteRTProvider implements IAIProvider {
         .slice(0, -1)
         .map(toLiteRTMessage)
         .filter((m) => m.content.trim().length > 0);
-      llm.resetConversation(JSON.stringify(history), systemPrompt);
+      const promptKey = stablePrompt(systemPrompt);
+      //same transcript continues the live conversation
+      const reuse = this.transcript !== null
+        && this.transcriptPrompt === promptKey
+        && JSON.stringify(this.transcript) === JSON.stringify(history);
+      if (!reuse) {
+        llm.resetConversation(JSON.stringify(history), systemPrompt);
+        this.transcript = null;
+      }
+      this.transcriptPrompt = promptKey;
 
+      let reply = '';
       const startTime = Date.now();
-      await llm.execute(
-        parts,
-        (token) => {
-          //drop chunks after an abort
-          if (aborted || !token) return;
-          onChunk(token);
-        },
-        { thinking: toThinkingOptions(options?.think) }
-      );
+      try {
+        await llm.execute(
+          parts,
+          (token) => {
+            //drop chunks after an abort
+            if (aborted || !token) return;
+            reply += token;
+            onChunk(token);
+          },
+          { thinking: toThinkingOptions(options?.think) }
+        );
+      } catch (e) {
+        //engine state may be half written
+        this.transcript = null;
+        throw e;
+      }
 
       if (!aborted) {
+        this.transcript = [...history, { role: 'model', content: reply }];
         const stats = llm.getStats();
         onMetrics?.({
           model: modelName,
@@ -429,6 +470,8 @@ export class LiteRTProvider implements IAIProvider {
           tokens: stats.completionTokens,
           tokensPerSec: stats.tokensPerSecond,
         });
+      } else {
+        this.transcript = null;
       }
       return {};
     });
@@ -465,7 +508,7 @@ export class LiteRTProvider implements IAIProvider {
     const llm = this.llm;
     const settings = Settings.getCached();
     //file or settings rebuild the engine
-    const loadKey = [model.file, settings.litertContextLength, settings.litertForceLoad].join('|');
+    const loadKey = [model.file, settings.litertContextLength, settings.litertForceLoad, settings.litertThreads].join('|');
     //encoders cost gigabytes, load on demand
     if (this.loadedModel === modelName && this.loadedKey === loadKey && (this.loadedMultimodal || !multimodal)) return llm;
 
@@ -473,6 +516,7 @@ export class LiteRTProvider implements IAIProvider {
     if (this.loadedModel) {
       this.loadedModel = null;
       this.loadedMultimodal = false;
+      this.transcript = null;
       await llm.unload();
     }
 
@@ -480,12 +524,29 @@ export class LiteRTProvider implements IAIProvider {
     await downloadLiteRTModel(modelName, onProgress);
 
     const forceLoad = settings.litertForceLoad;
+    const uri = localFile(model).uri;
+    //bundle metadata picks the backend, name guessing is the fallback
+    let info: Awaited<ReturnType<typeof inspectModel>> | null = null;
+    try {
+      info = await inspectModel(uri);
+    } catch (e) {
+      console.warn('[LiteRT] inspect failed:', e);
+    }
+    let backend: Backend = backendForFile(model.file);
+    if (info) {
+      try {
+        backend = recommendBackend(info, { device: getDeviceInfo() }).backend;
+      } catch {
+        backend = recommendBackend(info).backend;
+      }
+    }
     //compiled cache cannot grow
+    const contextCap = model.contextLength || info?.defaultContextTokens || 0;
     const configuredContext = Math.min(
       settings.litertContextLength || DEFAULT_CONTEXT_TOKENS,
-      model.contextLength || Infinity,
+      contextCap || Infinity,
     );
-    const backend: Backend = backendForFile(model.file);
+    const threads = settings.litertThreads;
 
     console.log(`[LiteRT] backend: ${backend}`);
 
@@ -528,11 +589,12 @@ export class LiteRTProvider implements IAIProvider {
           console.warn(`[LiteRT] recommendation: ${estimate.recommendation}`);
         }
 
-        await llm.loadModel(localFile(model).uri, {
+        await llm.loadModel(uri, {
           backend,
           multimodal,
           maxContextTokens: contextTokens,
           forceLoad,
+          ...(backend === 'cpu' && threads > 0 ? { numThreads: threads } : {}),
         });
 
         //unload model before os kills process
@@ -543,6 +605,7 @@ export class LiteRTProvider implements IAIProvider {
               if (!this.loadedModel) return;
               this.loadedModel = null;
               this.loadedMultimodal = false;
+              this.transcript = null;
               await llm.unload();
             }).catch(() => {});
           }
@@ -551,6 +614,7 @@ export class LiteRTProvider implements IAIProvider {
         this.loadedModel = modelName;
         this.loadedKey = loadKey;
         this.loadedMultimodal = multimodal;
+        this.transcript = null;
         console.log(`[LiteRT] loaded: ${modelName} context=${contextTokens} backend=${backend} multimodal=${multimodal}`);
         return llm;
       } catch (e) {

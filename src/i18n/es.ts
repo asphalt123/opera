@@ -1083,6 +1083,8 @@ export const es: Translations = {
     "El modelo se elimina de este dispositivo. Puedes volver a descargarlo más tarde.",
   "settings.litert.contextTitle": "Longitud de contexto",
   "settings.litert.contextHelp": "Presupuesto de caché KV: los valores bajos usan menos memoria.",
+  "settings.litert.threadsTitle": "Hilos de CPU",
+  "settings.litert.threadsHelp": "Núcleos de CPU que usan los modelos en el dispositivo con el backend de CPU. Los valores altos son más rápidos pero gastan más batería.",
   "settings.litert.forceLoad": "Forzar carga",
   "settings.litert.forceLoadHelp":
     "Omite la comprobación previa de memoria y permite descargar modelos demasiado grandes para este dispositivo. Puede fallar si el dispositivo se queda sin memoria.",

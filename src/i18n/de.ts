@@ -1083,6 +1083,8 @@ export const de: Translations = {
     "Das Modell wird von diesem Gerät entfernt. Du kannst es später erneut herunterladen.",
   "settings.litert.contextTitle": "Kontextlänge",
   "settings.litert.contextHelp": "KV-Cache-Budget – niedrigere Werte brauchen weniger Speicher.",
+  "settings.litert.threadsTitle": "CPU-Threads",
+  "settings.litert.threadsHelp": "CPU-Kerne für Modelle auf dem Gerät im CPU-Backend. Höhere Werte sind schneller, verbrauchen aber mehr Akku.",
   "settings.litert.forceLoad": "Laden erzwingen",
   "settings.litert.forceLoadHelp":
     "Überspringt die Speicherprüfung vorab und erlaubt das Herunterladen von Modellen, die für dieses Gerät zu groß sind. Kann abstürzen, wenn dem Gerät der Speicher ausgeht.",

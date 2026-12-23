@@ -1328,6 +1328,7 @@ export default function SettingsDrawer({
   const [litertSearchHandoff, setLitertSearchHandoff] = useState(false);
   const [litertForceLoad, setLitertForceLoadState] = useState(false);
   const [litertContextLength, setLitertContextLengthState] = useState("8192");
+  const [litertThreads, setLitertThreadsState] = useState("4");
   const [installedLitertModels, setInstalledLitertModels] = useState<
     LiteRTModelInfo[]
   >([]);
@@ -1607,6 +1608,13 @@ export default function SettingsDrawer({
     { id: "4096", label: "4k" },
     { id: "8192", label: "8k" },
   ]);
+
+  const litertThreadOptions = [
+    { id: "2", label: "2" },
+    { id: "4", label: "4" },
+    { id: "6", label: "6" },
+    { id: "8", label: "8" },
+  ];
 
   const ollamaContextLengthOptions = withContextFloor("ollama", [
     { id: "8192", label: "8k" },
@@ -1937,6 +1945,7 @@ export default function SettingsDrawer({
       setLockScreenConsentState(s.lockScreenConsent);
       setLitertForceLoadState(s.litertForceLoad);
       setLitertContextLengthState(String(s.litertContextLength));
+      setLitertThreadsState(String(s.litertThreads || 4));
       setOnDeviceDisabledModelsState(getOnDeviceDisabledModels());
     };
     //other devices change settings through sync
@@ -2719,6 +2728,12 @@ export default function SettingsDrawer({
     setLitertContextLengthState(v);
     const parsed = parseInt(v, 10);
     if (!isNaN(parsed)) Settings.set("litertContextLength", parsed);
+  };
+
+  const setLitertThreads = (v: string) => {
+    setLitertThreadsState(v);
+    const parsed = parseInt(v, 10);
+    if (!isNaN(parsed)) Settings.set("litertThreads", parsed);
   };
 
   const saveOnDeviceDisabledModels = (next: string[]) => {
@@ -5995,6 +6010,40 @@ export default function SettingsDrawer({
                   options={litertContextLengthOptions}
                   selectedValue={litertContextLength}
                   onSelect={setLitertContextLength}
+                />
+              </Group>
+            </View>
+          </View>
+        )}
+
+        {litertSupported && (
+          <View style={styles.sheetCard}>
+            <View
+              style={[
+                styles.settingRowVertical,
+                { marginBottom: 0 },
+                isLitertSheetWide && styles.toggleGroupRow,
+              ]}
+            >
+              <View style={isLitertSheetWide && styles.toggleGroupContent}>
+                <Text style={styles.settingLabel}>
+                  {t("settings.litert.threadsTitle")}
+                </Text>
+                <Text
+                  style={[
+                    styles.helpText,
+                    !isLitertSheetWide && { marginBottom: Spacing.md },
+                  ]}
+                >
+                  {t("settings.litert.threadsHelp")}
+                </Text>
+              </View>
+              <Group style={isLitertSheetWide && sheetSliderStyle}>
+                <Slider
+                  icon={generalIcon}
+                  options={litertThreadOptions}
+                  selectedValue={litertThreads}
+                  onSelect={setLitertThreads}
                 />
               </Group>
             </View>
