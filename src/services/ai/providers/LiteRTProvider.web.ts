@@ -28,6 +28,14 @@ export function hasLiteRTGpu(): boolean {
   return false;
 }
 
+export type LiteRTBackend = 'cpu' | 'gpu';
+
+export async function getLiteRTBackend(): Promise<LiteRTBackend | null> {
+  return null;
+}
+
+export async function setLiteRTBackend(): Promise<void> {}
+
 export function deleteLiteRTModel(): void {}
 
 export class LiteRTDownloadCancelled extends Error {
@@ -37,7 +45,7 @@ export class LiteRTDownloadCancelled extends Error {
   }
 }
 
-export async function getPendingLiteRTDownload(): Promise<{ model: string; file?: string } | null> {
+export async function getPendingLiteRTDownload(): Promise<{ model: string; file?: string; backend?: LiteRTBackend } | null> {
   return null;
 }
 

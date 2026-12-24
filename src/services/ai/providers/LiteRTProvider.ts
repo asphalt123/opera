@@ -38,6 +38,9 @@ const FALLBACK_CONTEXT_TOKENS = [8192, 4096, 2048, 1024];
 //documents survive ios cache eviction
 const MODELS_DIR = 'litert-models';
 const PENDING_KEY = 'litert_pending_download';
+const BACKENDS_KEY = 'litert_backends';
+
+export type LiteRTBackend = 'cpu' | 'gpu';
 
 function modelsDirectory(): Directory {
   return new Directory(Paths.document, MODELS_DIR);
@@ -61,6 +64,34 @@ function localSize(file: File): number {
     return file.exists ? (file.size ?? 0) : 0;
   } catch {
     return 0;
+  }
+}
+
+//remember the picked build per model
+async function readLiteRTBackends(): Promise<Record<string, LiteRTBackend>> {
+  try {
+    const stored = await Settings.getLocal(BACKENDS_KEY);
+    const parsed = stored ? JSON.parse(stored) : {};
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function getLiteRTBackend(modelName: string): Promise<LiteRTBackend | null> {
+  const backends = await readLiteRTBackends();
+  const value = backends[modelName];
+  return value === 'gpu' || value === 'cpu' ? value : null;
+}
+
+export async function setLiteRTBackend(modelName: string, backend: LiteRTBackend): Promise<void> {
+  try {
+    const backends = await readLiteRTBackends();
+    if (backends[modelName] === backend) return;
+    backends[modelName] = backend;
+    await Settings.setLocal(BACKENDS_KEY, JSON.stringify(backends));
+  } catch (error) {
+    console.warn('[LiteRT] could not save the backend:', error);
   }
 }
 
@@ -152,11 +183,14 @@ function createDownloadReporter(modelName: string, model: CatalogEntry, onProgre
   const title = getLiteRTModelLabel(modelName);
   const pending = t('download.starting');
   let started = false;
+  let settled = false;
   let lastBytes = 0;
   let lastTime = Date.now();
   let speed = 0;
 
   const report = (received: number) => {
+    //late chunks after the finish update
+    if (settled) return;
     started = true;
     const now = Date.now();
     const elapsed = (now - lastTime) / 1000;
@@ -177,6 +211,7 @@ function createDownloadReporter(modelName: string, model: CatalogEntry, onProgre
 
   //foreground service before the first chunk
   const start = async (resumedFrom = 0) => {
+    if (settled) return;
     started = true;
     lastBytes = resumedFrom;
     lastTime = Date.now();
@@ -188,7 +223,8 @@ function createDownloadReporter(modelName: string, model: CatalogEntry, onProgre
 
   //cached models leave the tray alone
   const settle = async (succeeded: boolean) => {
-    if (!started) return;
+    if (!started || settled) return;
+    settled = true;
     if (succeeded) await NotificationService.displayDownloadFinished(id, title);
     else await NotificationService.cancelNotification(id);
   };
@@ -240,29 +276,41 @@ function resumeStateFor(entry: CatalogEntry, file: File): DownloadPauseState | n
 }
 
 //settings can finish a mid-flight model
-async function setPendingDownload(modelName: string | null, file?: string): Promise<void> {
+async function setPendingDownload(modelName: string | null, file?: string, backend?: LiteRTBackend): Promise<void> {
   try {
-    const value = !modelName ? '' : file ? `${modelName}|${file}` : modelName;
+    //model|file|backend, empty parts omitted
+    const value = !modelName
+      ? ''
+      : backend
+        ? `${modelName}|${file ?? ''}|${backend}`
+        : file
+          ? `${modelName}|${file}`
+          : modelName;
     await Settings.setLocal(PENDING_KEY, value);
   } catch (error) {
     console.warn('[LiteRT] could not record the pending download:', error);
   }
 }
 
-export async function getPendingLiteRTDownload(): Promise<{ model: string; file?: string } | null> {
+export async function getPendingLiteRTDownload(): Promise<{ model: string; file?: string; backend?: LiteRTBackend } | null> {
   try {
     const stored = (await Settings.getLocal(PENDING_KEY))?.trim();
     if (!stored) return null;
-    const split = stored.indexOf('|');
-    const modelName = split >= 0 ? stored.slice(0, split) : stored;
-    const file = split >= 0 ? stored.slice(split + 1) : undefined;
+    const parts = stored.split('|');
+    const modelName = parts[0] ?? '';
+    const file = parts[1] || undefined;
+    const backend = parts[2] === 'cpu' || parts[2] === 'gpu' ? parts[2] : undefined;
     const entry = getCatalogEntry(modelName);
     if (!entry?.url) return null;
-    const variant = file ? variantsOf(entry).find((v) => v.file === file) : undefined;
+    const variants = variantsOf(entry);
+    const variant = file
+      ? variants.find((v) => v.file === file && (!backend || v.backend === backend))
+        ?? variants.find((v) => v.file === file)
+      : undefined;
     //finished blobs have nothing left to resume
     const target = variant ? variantEntry(entry, variant) : entry;
     if (target.sizeBytes > 0 && localSize(localFile(target)) >= target.sizeBytes) return null;
-    return { model: modelName, file: variant?.file };
+    return { model: modelName, file: variant?.file, backend: backend ?? variant?.backend };
   } catch {
     return null;
   }
@@ -273,13 +321,18 @@ export function cancelLiteRTDownload(modelName: string): void {
 }
 
 //download now, build the engine later
-export async function downloadLiteRTModel(modelName: string, onProgress?: ProgressCallback, variantFile?: string): Promise<void> {
+export async function downloadLiteRTModel(modelName: string, onProgress?: ProgressCallback, variantFile?: string, backend?: LiteRTBackend): Promise<void> {
   const entry = getCatalogEntry(modelName);
   if (!entry?.url) throw new Error(`Unknown LiteRT model: ${modelName}`);
   if (!isProviderSupported('litert')) throw new Error('LiteRT-LM is not available on this platform');
   const variants = variantsOf(entry);
-  const requested = variantFile ? variants.find((v) => v.file === variantFile) : undefined;
+  const requested = variantFile
+    ? variants.find((v) => v.file === variantFile && (!backend || v.backend === backend))
+      ?? variants.find((v) => v.file === variantFile)
+    : undefined;
   const variant = requested ?? installedVariant(entry) ?? defaultVariant(entry);
+  //keep the picked build for loading
+  if (backend) await setLiteRTBackend(modelName, variant.backend);
   if (isVariantDownloaded(entry, variant)) return;
   const model = variantEntry(entry, variant);
 
@@ -322,7 +375,7 @@ export async function downloadLiteRTModel(modelName: string, onProgress?: Progre
 
   const download = (async () => {
     await reporter.start(alreadyDone);
-    await setPendingDownload(modelName, model.file);
+    await setPendingDownload(modelName, model.file, variant.backend);
     try {
       await (resumeState ? task.resumeAsync() : task.downloadAsync());
     } catch (e) {
@@ -585,12 +638,30 @@ export class LiteRTProvider implements IAIProvider {
       model = (await fetchCatalogEntry(modelName).catch(() => null)) ?? model;
     }
     if (!model?.url) throw new Error(`Unknown LiteRT model: ${modelName}`);
-    //load the build that is on disk
-    const variants = variantsOf(model);
-    const activeVariant = installedVariant(model) ?? defaultVariant(model);
+    const entry = model;
+    const variants = variantsOf(entry);
+    const installed = variants.filter((variant) => isVariantDownloaded(entry, variant));
+    const savedBackend = await getLiteRTBackend(modelName);
+    const savedVariant = savedBackend
+      ? variants.find((variant) => variant.backend === savedBackend)
+      : undefined;
+    const gpuCapable = hasLiteRTGpu();
+    const installedChoice =
+      (gpuCapable ? installed.find((variant) => variant.backend === 'gpu') : undefined) ??
+      installed.find((variant) => variant.backend === 'cpu') ??
+      installed[0];
+    //saved choice wins when its build is on disk
+    const savedFile = savedVariant?.file;
+    const activeVariant =
+      savedVariant && (installed.length === 0 || installed.some((variant) => variant.file === savedFile))
+        ? savedVariant
+        : installedChoice ??
+          (gpuCapable ? variants.find((variant) => variant.backend === 'gpu') : undefined) ??
+          defaultVariant(entry);
     //more than one build means the user picked one
     const pickedBuild = variants.length > 1 ? activeVariant.backend : null;
-    model = variantEntry(model, activeVariant);
+    const buildChoice = pickedBuild ?? '';
+    model = variantEntry(entry, activeVariant);
 
     if (!this.llm) this.llm = createLLM();
     const llm = this.llm;
@@ -603,7 +674,7 @@ export class LiteRTProvider implements IAIProvider {
       const contextTokens = Math.min(requestedContext, this.loadedContextCap || Infinity);
       //threads only change the cpu backend
       const threadKey = this.loadedBackend === 'cpu' && threads > 0 ? threads : '';
-      const key = [model.file, contextTokens, settings.litertForceLoad, threadKey].join('|');
+      const key = [model.file, contextTokens, settings.litertForceLoad, buildChoice, threadKey].join('|');
       if (key === this.loadedKey) return llm;
     }
 
@@ -629,11 +700,18 @@ export class LiteRTProvider implements IAIProvider {
     }
     //picked build sets the backend, else the bundle decides
     let backend: Backend = pickedBuild ?? backendForFile(model.file);
-    if (info && !pickedBuild) {
-      try {
-        backend = recommendBackend(info, { device: getDeviceInfo() }).backend;
-      } catch {
-        backend = recommendBackend(info).backend;
+    if (info) {
+      const declared = info.backends?.text ?? [];
+      //a bundle that cannot run gpu stays on cpu
+      if (pickedBuild === 'gpu' && declared.length > 0 && !declared.some((b) => b === 'gpu')) {
+        console.warn('[LiteRT] bundle does not declare gpu, using cpu');
+        backend = 'cpu';
+      } else if (!pickedBuild) {
+        try {
+          backend = recommendBackend(info, { device: getDeviceInfo() }).backend;
+        } catch {
+          backend = recommendBackend(info).backend;
+        }
       }
     }
     //compiled cache cannot grow
@@ -722,7 +800,7 @@ export class LiteRTProvider implements IAIProvider {
           //threads only change the cpu backend
           const threadKey = attemptBackend === 'cpu' && threads > 0 ? threads : '';
           //file, effective context or settings rebuild the engine
-          this.loadedKey = [model.file, configuredContext, forceLoad, threadKey].join('|');
+          this.loadedKey = [model.file, configuredContext, forceLoad, buildChoice, threadKey].join('|');
           this.loadedModel = modelName;
           this.loadedMultimodal = multimodal;
           this.loadedBackend = attemptBackend;

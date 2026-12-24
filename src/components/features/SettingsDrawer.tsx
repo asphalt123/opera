@@ -82,6 +82,7 @@ import {
     deleteLiteRTModel,
     downloadLiteRTModel,
     getInstalledLiteRTModels,
+    getLiteRTBackend,
     getLiteRTModelLabel,
     getPendingLiteRTDownload,
     hasLiteRTGpu,
@@ -90,6 +91,7 @@ import {
     LiteRTDownloadCancelled,
     LiteRTDownloadSnapshot,
     LiteRTModelInfo,
+    setLiteRTBackend,
     subscribeLiteRTDownload,
 } from "../../services/ai/providers/LiteRTProvider";
 import { LocalModelSheet } from "../../services/ai/providers/LocalProvider";
@@ -1234,6 +1236,7 @@ export default function SettingsDrawer({
     description?: string | null;
     //picked build before download
     variantFile?: string;
+    variantBackend?: "cpu" | "gpu";
   } | null>(null);
   //installed model shown in detail sheet
   const [installedModel, setInstalledModel] = useState<{
@@ -2760,13 +2763,17 @@ export default function SettingsDrawer({
     setLitertPage(page);
   };
 
-  const handleDownloadLitert = async (entry: CatalogEntry, variantFile?: string) => {
+  const handleDownloadLitert = async (
+    entry: CatalogEntry,
+    variantFile?: string,
+    variantBackend?: "cpu" | "gpu",
+  ) => {
     showLitertPage("provider");
     setDownloadingLitert(entry.repoId);
     setLitertDownloadProgress(null);
     try {
       //progress arrives through the shared subscription below
-      await downloadLiteRTModel(entry.repoId, undefined, variantFile);
+      await downloadLiteRTModel(entry.repoId, undefined, variantFile, variantBackend);
     } catch (e) {
       //failures alert, cancels do not
       if (!(e instanceof LiteRTDownloadCancelled)) {
@@ -2824,7 +2831,7 @@ export default function SettingsDrawer({
           style: "primary",
           onPress: () => {
             setAlertModalVisible(false);
-            handleDownloadLitert(entry, variant?.file);
+            handleDownloadLitert(entry, variant?.file, variant?.backend);
           },
         },
         {
@@ -2972,19 +2979,31 @@ export default function SettingsDrawer({
       ),
     );
     const entry = await fetchCatalogEntry(repoId);
-    //prefer what is installed, then gpu on capable devices
+    //prefer saved choice, then installed, then gpu
     const variants = entry?.variants ?? [];
-    const installed = variants.find((v) =>
+    const gpuAvailable = hasLiteRTGpu();
+    const installedAll = variants.filter((v) =>
       isLiteRTModelVariantDownloaded(repoId, v.file),
     );
+    const installedPreferred =
+      installedAll.find((v) => v.backend === (gpuAvailable ? "gpu" : "cpu")) ??
+      installedAll[0];
+    const saved = await getLiteRTBackend(repoId);
     const preferred =
-      installed ??
-      (hasLiteRTGpu() ? variants.find((v) => v.backend === "gpu") : undefined) ??
+      (saved ? variants.find((v) => v.backend === saved) : undefined) ??
+      installedPreferred ??
+      (gpuAvailable ? variants.find((v) => v.backend === "gpu") : undefined) ??
       variants.find((v) => v.file === entry?.file) ??
       variants[0];
     setLitertDetail((prev) =>
       prev?.repoId === repoId
-        ? { ...prev, entry, loading: false, variantFile: preferred?.file }
+        ? {
+            ...prev,
+            entry,
+            loading: false,
+            variantFile: preferred?.file,
+            variantBackend: preferred?.backend,
+          }
         : prev,
     );
   };
@@ -3077,7 +3096,7 @@ export default function SettingsDrawer({
     getPendingLiteRTDownload().then((pending) => {
       if (dropped || !pending) return;
       const entry = getCatalogEntry(pending.model);
-      if (entry?.url) handleDownloadLitert(entry, pending.file);
+      if (entry?.url) handleDownloadLitert(entry, pending.file, pending.backend);
     });
     return () => {
       dropped = true;
@@ -6884,11 +6903,11 @@ export default function SettingsDrawer({
 
   const renderLitertDetail = () => {
     if (!litertDetail) return null;
-    const { repoId, entry: resolved, loading, description, variantFile } = litertDetail;
+    const { repoId, entry: resolved, loading, description, variantFile, variantBackend } = litertDetail;
     const entry = resolved ?? getCatalogEntry(repoId);
     const variants = entry?.variants ?? [];
     const selected =
-      variants.find((v) => v.file === variantFile) ??
+      variants.find((v) => v.file === variantFile && (!variantBackend || v.backend === variantBackend)) ??
       variants.find((v) => v.file === resolved?.file) ??
       variants[0];
     const installed = selected
@@ -6968,24 +6987,32 @@ export default function SettingsDrawer({
               <Group>
                 {variants.map((variant) => (
                   <ActionButton
-                    key={variant.file}
+                    key={`${variant.backend}:${variant.file}`}
                     label={
                       variant.backend === "gpu"
                         ? t("settings.litert.variantGpu")
                         : t("settings.litert.variantCpu")
                     }
-                    onPress={() =>
+                    onPress={() => {
                       setLitertDetail((prev) =>
                         prev?.repoId === repoId
-                          ? { ...prev, variantFile: variant.file }
+                          ? {
+                              ...prev,
+                              variantFile: variant.file,
+                              variantBackend: variant.backend,
+                            }
                           : prev,
-                      )
-                    }
+                      );
+                      //remember the picked build for loading
+                      setLiteRTBackend(repoId, variant.backend).catch(() => {});
+                    }}
                     rightElement={
                       <Text
                         style={[
                           styles.infoValue,
-                          variant.file === selected?.file && styles.infoValueActive,
+                          variant.file === selected?.file &&
+                            variant.backend === selected?.backend &&
+                            styles.infoValueActive,
                         ]}
                         numberOfLines={1}
                       >

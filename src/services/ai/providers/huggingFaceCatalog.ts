@@ -8,7 +8,7 @@ const HF_AVATARS = 'https://huggingface.co/api/avatars';
 const MODEL_EXT = '.litertlm';
 const CACHE_KEY = 'litert_catalog';
 //bump when variant picking changes
-export const VARIANTS_VERSION = 1;
+export const VARIANTS_VERSION = 2;
 const LIST_LIMIT = 100;
 const SEARCH_LIMIT = 40;
 //resolving costs one blob call each
@@ -325,8 +325,9 @@ function fileBackends(file: string, meta?: ManifestFile): { cpu: boolean; gpu: b
   if (meta?.backends.length) {
     return { cpu: meta.backends.includes('cpu'), gpu: meta.backends.includes('gpu') };
   }
-  const gpu = GPU_BUILD.test(file);
-  return { cpu: !gpu, gpu };
+  //untagged bundles run on cpu and gpu by default
+  if (!GPU_BUILD.test(file)) return { cpu: true, gpu: true };
+  return { cpu: false, gpu: true };
 }
 
 //smallest fitting build per backend, cpu first
@@ -350,19 +351,22 @@ function pickFiles(
   //gpu-only repo, gpu is the single choice
   const base = standard ?? candidates.find((s) => info(s).gpu);
   if (!base) return null;
-  //separate gpu build only when the standard one cannot use the gpu
-  const gpu = standard && !info(standard).gpu && !GEMMA_4.test(repoId)
-    ? candidates.find((s) => s !== standard && info(s).gpu)
-    : undefined;
   const toVariant = (s: HFSibling, backend: 'cpu' | 'gpu'): CatalogVariant => ({
     file: s.rfilename,
     url: `https://huggingface.co/${repoId}/resolve/main/${s.rfilename}`,
     sizeBytes: s.size!,
     backend,
   });
-  const variants = [toVariant(base, standard ? 'cpu' : 'gpu')];
+  const variants: CatalogVariant[] = [];
+  //a dual build offers both choices on the same file
+  if (info(base).cpu) variants.push(toVariant(base, 'cpu'));
+  if (info(base).gpu) variants.push(toVariant(base, 'gpu'));
+  //separate gpu build only when the standard one cannot use the gpu
+  const gpu = standard && !info(standard).gpu && !GEMMA_4.test(repoId)
+    ? candidates.find((s) => s !== standard && info(s).gpu)
+    : undefined;
   if (gpu) variants.push(toVariant(gpu, 'gpu'));
-  const chosen = variants[0];
+  const chosen = variants.find((v) => v.file === base.rfilename) ?? variants[0];
   return { file: chosen.file, url: chosen.url, sizeBytes: chosen.sizeBytes, variants };
 }
 
